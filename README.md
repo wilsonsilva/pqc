@@ -11,7 +11,7 @@
   <img src="docs/screenshots/window.png" alt="The pqc window: SSH, HTTPS & TLS, Browsers, Encryption keys and VPN checks, each with a status mark and a Fix button" width="640">
 </p>
 
-pqc is a macOS menu-bar app, a CLI, and a [Claude Code](https://code.claude.com) skill. It's Rust, with a [gpui](https://www.gpui.rs) window and a native menu with Pareto-style status marks.
+pqc is a macOS menu-bar app, a CLI, and an agent skill for [Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex) and other agents. It's Rust, with a [gpui](https://www.gpui.rs) window and a native menu with Pareto-style status marks.
 
 ## Why
 
@@ -93,15 +93,25 @@ pqc --revert <id>     # undo it
 pqc --open            # start the app with its window open
 ```
 
-## Claude Code skill
+## Agent skill
 
-[`skill/pqc/`](skill/pqc/SKILL.md) audits a Mac and, when asked, fixes each finding and confirms it with a re-check. It uses the `pqc` binary when it's installed and checks by hand when it isn't. [`reference.md`](skill/pqc/reference.md) has the detect, fix, verify and undo steps for every check.
+[`skills/pqc/`](skills/pqc/SKILL.md) audits a Mac and, when asked, fixes each finding and confirms it with a re-check. It uses the `pqc` binary when it's installed and checks by hand when it isn't. [`reference.md`](skills/pqc/reference.md) has the detect, fix, verify and undo steps for every check. It works in Claude Code, Codex, and any agent that reads `SKILL.md` skills.
+
+Install it with the [skills](https://github.com/vercel-labs/skills) CLI:
 
 ```sh
-ln -s "$PWD/skill/pqc" ~/.claude/skills/pqc
+npx skills add wilsonsilva/pqc            # or: bunx skills add wilsonsilva/pqc
+npx skills add wilsonsilva/pqc -g -a claude-code -a codex   # globally, for named agents
 ```
 
-Then ask *"is this Mac quantum-safe?"*, or run `/pqc` (audit) or `/pqc fix` (audit and fix).
+Or link it from a clone:
+
+```sh
+ln -s "$PWD/skills/pqc" ~/.claude/skills/pqc    # Claude Code
+ln -s "$PWD/skills/pqc" ~/.agents/skills/pqc    # Codex
+```
+
+Then ask *"is this Mac quantum-safe?"*, or invoke it directly: `/pqc` or `/pqc fix` in Claude Code, `$pqc` or `$pqc fix` in Codex.
 
 ## Development
 

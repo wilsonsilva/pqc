@@ -1,0 +1,4 @@
+interface:
+  display_name: "Post-quantum audit"
+  short_description: "Find and fix a Mac's harvest-now-decrypt-later gaps"
+  default_prompt: "Use $pqc to check whether this Mac uses post-quantum key exchange."

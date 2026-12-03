@@ -8,7 +8,7 @@ argument-hint: "[fix]"
 
 The threat is **harvest-now-decrypt-later**: traffic and files encrypted today with classical key exchange (ECDH, X25519, RSA) can be recorded and decrypted once a quantum computer exists. The defence is hybrid post-quantum key exchange (ML-KEM combined with X25519). Signatures (SSH keys, certificates) aren't harvestable, so they rank below key exchange.
 
-`$ARGUMENTS` containing `fix` means the user already asked for fixes; otherwise audit, report, and offer.
+If the user asked for fixes (in words, or by invoking the skill with `fix`, e.g. `/pqc fix` or `$pqc fix`), audit, report, then fix. Otherwise audit, report, and offer.
 
 ## 1. Audit
 
@@ -38,6 +38,6 @@ Guardrails:
 - Change user-level config only (`~/.ssh/config`, the shell's PATH, per-user settings). Touch `/etc` or use `sudo` only when the user asks for it by name.
 - Keep classical algorithms as a fallback (`KexAlgorithms ^…` prepends): old servers must still connect.
 - Leave private keys in place; add post-quantum subkeys or identities next to the old ones and let the user retire the old ones.
-- When a fix installs software, follow the machine's own rules for installers (e.g. a CLAUDE.md about install scripts).
+- When a fix installs software, follow the machine's own rules for installers (e.g. an AGENTS.md or CLAUDE.md about install scripts).
 
 Done when every `fail` is fixed and verified, declined by the user, or listed with why it can't be fixed on this machine (e.g. Tailscale offers no setting). Report that list, with each undo command.
