@@ -156,7 +156,7 @@ Code layout:
 
 ## Sources
 
-- NSA, *Immediate Actions to Push Toward Post-Quantum* (Dec 2026): [`CSA_Immediate_Actions_Push_Toward_PQC.pdf`](CSA_Immediate_Actions_Push_Toward_PQC.pdf). Step 1 is an inventory of where cryptography is used; step 5 is updating software to turn on post-quantum support. pqc does both for one Mac.
+- NSA, *Immediate Actions to Push Toward Post-Quantum* (Dec 2026): [`docs/CSA_Immediate_Actions_Push_Toward_PQC.pdf`](docs/CSA_Immediate_Actions_Push_Toward_PQC.pdf). Step 1 is an inventory of where cryptography is used; step 5 is updating software to turn on post-quantum support. pqc does both for one Mac.
 - [sudolabs: macOS SSH post-quantum key exchange fix](https://sudolabs.nz/blog/macos-ssh-post-quantum-key-exchange-fix)
 - [OpenSSH: post-quantum cryptography](https://www.openssh.org/pq.html): sntrup761 has been the default since 9.0, ML-KEM since 10.0, and the warning appeared in 10.1.
 - [Apple: quantum-secure TLS in OS 26](https://support.apple.com/en-gb/122756)
