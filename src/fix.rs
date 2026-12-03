@@ -312,8 +312,8 @@ mod tests {
 
     #[test]
     fn mullvad_fix_runs_the_cli() {
-        let sys = FakeSystem::new().file("/opt/homebrew/bin/mullvad", "").on(
-            "/opt/homebrew/bin/mullvad tunnel set quantum-resistant on",
+        let sys = FakeSystem::new().file("/usr/local/bin/mullvad", "").on(
+            "/usr/local/bin/mullvad tunnel set quantum-resistant on",
             ok(""),
         );
         assert!(apply(&sys, MULLVAD_QUANTUM).is_ok());

@@ -1,24 +1,26 @@
-//! pqc: a menu-bar app that checks this Mac uses post-quantum key exchange.
+//! pqc: a menu-bar app that checks this Mac uses post-quantum key exchange. On Linux it is
+//! only the CLI, and `pqc` alone runs `--print`.
 //!
 //! Also a CLI (used by the pqc skill):
-//!   pqc --open             start with the window open
+//!   pqc --open             start with the window open (macOS)
 //!   pqc --print            run the checks, print them; exit 1 if any failed
 //!   pqc --json             the same as JSON
 //!   pqc --fix <id>         apply one of pqc's fixes (ids are in the findings' `fix` field)
 //!   pqc --revert <id>      undo it
 
+#[cfg(target_os = "macos")]
 mod ui;
 
-use gpui::{App, Application};
 use pqc::checks::{self, Group, Status};
 use pqc::settings::Settings;
-use pqc::system::{MacSystem, System};
+use pqc::system::{HostSystem, Os, System};
 
 const USAGE: &str = "usage: pqc [--print | --json | --open | --fix <id> | --revert <id> | --list-checks | --list-fixes]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() && args[0] != "--open" {
+    let gui = Os::current() == Os::Mac && args.first().is_none_or(|a| a == "--open");
+    if !gui {
         // CLI: exit quietly when the reader goes away (`pqc --json | head`), like other tools.
         // Rust ignores SIGPIPE by default, which turns that into a panic.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -29,12 +31,13 @@ fn main() {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        [] if Os::current() == Os::Linux => std::process::exit(print_once(false)),
         [] => run_app(false),
         ["--open"] => run_app(true),
         ["--print"] => std::process::exit(print_once(false)),
         ["--json"] => std::process::exit(print_once(true)),
-        ["--fix", id] => std::process::exit(report(pqc::fix::apply(&MacSystem::new(), id))),
-        ["--revert", id] => std::process::exit(report(pqc::fix::revert(&MacSystem::new(), id))),
+        ["--fix", id] => std::process::exit(report(pqc::fix::apply(&HostSystem::new(), id))),
+        ["--revert", id] => std::process::exit(report(pqc::fix::revert(&HostSystem::new(), id))),
         ["--list-checks"] => {
             for c in checks::ALL {
                 println!("{}\t{}", c.id, c.name);
@@ -52,7 +55,15 @@ fn main() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn run_app(_open: bool) {
+    eprintln!("pqc: the window is macOS-only; use pqc --print or pqc --json");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "macos")]
 fn run_app(open: bool) {
+    use gpui::{App, Application};
     Application::new().run(move |cx: &mut App| {
         cx.set_global(ui::AppState::load());
         ui::menu::install(cx);
@@ -97,8 +108,8 @@ fn report(result: Result<String, String>) -> i32 {
 
 /// Runs every enabled check and prints it; exits 1 if any failed.
 fn print_once(json: bool) -> i32 {
-    let sys = MacSystem::new();
-    let settings = Settings::load(&Settings::path(&sys.home()));
+    let sys = HostSystem::new();
+    let settings = Settings::load(&Settings::path(&sys.home(), Os::current()));
     let findings = checks::run_all(&sys, &settings.disabled);
     if json {
         println!(

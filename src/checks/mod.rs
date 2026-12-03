@@ -1,4 +1,4 @@
-//! The checks. Each [`CheckDef`] turns what it finds into [`Finding`]s; the menu, window and
+//! The checks, for macOS and Linux. Each [`CheckDef`] turns what it finds into [`Finding`]s; the menu, window and
 //! `--print`/`--json` only display findings.
 
 use std::collections::BTreeSet;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::system::System;
+use crate::system::{Os, System};
 
 mod browsers;
 mod keys;
@@ -19,7 +19,7 @@ mod vpn;
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Pass,
-    /// Worth knowing, but nothing on this Mac to change.
+    /// Worth knowing, but nothing on this machine to change.
     Info,
     /// pqc couldn't tell.
     Unknown,
@@ -92,15 +92,19 @@ impl Finding {
 /// What every check may need.
 pub struct Ctx<'a> {
     pub sys: &'a dyn System,
+    pub os: Os,
     /// Directories of the PATH a login shell builds (Homebrew, mise, asdf, ...).
     pub path: Vec<PathBuf>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn discover(sys: &'a dyn System) -> Self {
+        let os = Os::current();
+        let shell = std::env::var("SHELL").ok();
         Ctx {
             sys,
-            path: tools::login_path(sys),
+            os,
+            path: tools::login_path(sys, os, shell.as_deref()),
         }
     }
 
@@ -166,7 +170,7 @@ pub const ALL: &[CheckDef] = &[
     check(
         "ssh.server",
         Group::Ssh,
-        "Remote Login offers post-quantum key exchange",
+        "This machine's SSH server offers it",
         false,
         ssh::server,
     ),
@@ -180,7 +184,7 @@ pub const ALL: &[CheckDef] = &[
     check(
         "tls.system",
         Group::Tls,
-        "macOS networking (URLSession)",
+        "System TLS (macOS networking or OpenSSL)",
         false,
         tls::system,
     ),
@@ -282,7 +286,16 @@ pub(crate) mod test_support {
     pub fn ctx(sys: &FakeSystem) -> Ctx<'_> {
         Ctx {
             sys,
+            os: Os::Mac,
             path: vec!["/opt/homebrew/bin".into(), "/usr/bin".into()],
+        }
+    }
+
+    pub fn linux_ctx(sys: &FakeSystem) -> Ctx<'_> {
+        Ctx {
+            sys,
+            os: Os::Linux,
+            path: vec!["/usr/local/bin".into(), "/usr/bin".into()],
         }
     }
 

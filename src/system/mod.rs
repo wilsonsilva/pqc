@@ -4,11 +4,30 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-mod macos;
-pub use macos::MacSystem;
+mod host;
+pub use host::HostSystem;
 
 #[cfg(test)]
 pub mod fake;
+
+/// The operating system the checks look at. Paths, tools and advice differ between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Mac,
+    /// Linux, and any other Unix pqc is built for.
+    Linux,
+}
+
+impl Os {
+    /// The one pqc was built for.
+    pub const fn current() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::Mac
+        } else {
+            Os::Linux
+        }
+    }
+}
 
 /// A command to run. It starts from an empty environment plus `HOME`, `LANG` and a basic
 /// `PATH`, so pqc's own environment never changes what a check sees.

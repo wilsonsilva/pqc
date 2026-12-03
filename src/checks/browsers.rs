@@ -1,10 +1,115 @@
 //! Browsers: Chrome 131+, Firefox 132+ and Safari 26+ offer X25519MLKEM768 by default.
+//! macOS apps are read from /Applications; on Linux, browsers are found on PATH.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::tools::{app_version, version_after};
+use super::tools::{app_version, find, version_after};
 use super::{Ctx, Finding, Status};
-use crate::system::Cmd;
+use crate::system::{Cmd, Os};
+
+/// Linux Chromium browsers: (name, command, managed policy directory).
+const CHROMIUM_LINUX: &[(&str, &str, &str)] = &[
+    (
+        "Google Chrome",
+        "google-chrome",
+        "/etc/opt/chrome/policies/managed",
+    ),
+    (
+        "Microsoft Edge",
+        "microsoft-edge",
+        "/etc/opt/edge/policies/managed",
+    ),
+    (
+        "Brave Browser",
+        "brave-browser",
+        "/etc/brave/policies/managed",
+    ),
+    ("Chromium", "chromium", "/etc/chromium/policies/managed"),
+    (
+        "Chromium",
+        "chromium-browser",
+        "/etc/chromium-browser/policies/managed",
+    ),
+];
+
+/// Linux Gecko browsers, whose `--version` is the Firefox version they're built on.
+const GECKO_LINUX: &[(&str, &str)] = &[
+    ("Firefox", "firefox"),
+    ("LibreWolf", "librewolf"),
+    ("Waterfox", "waterfox"),
+];
+
+/// The version a Linux browser prints for `--version`, e.g. `Google Chrome 131.0.6778.85`.
+fn linux_version(ctx: &Ctx, bin: &Path) -> Option<String> {
+    let out = ctx
+        .sys
+        .run(&Cmd::new(bin.to_string_lossy(), &["--version"]))
+        .ok()
+        .filter(|o| o.success)?;
+    out.stdout
+        .split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .map(str::to_string)
+}
+
+/// Installed Linux Chromium browsers: (name, version, policy directory).
+fn linux_chromiums(ctx: &Ctx) -> Vec<(&'static str, String, &'static str)> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    CHROMIUM_LINUX
+        .iter()
+        .filter_map(|(name, cmd, policies)| {
+            let bin = find(ctx, cmd).into_iter().next()?;
+            let real = ctx.sys.canonical(&bin);
+            if seen.contains(&real) {
+                return None;
+            }
+            seen.push(real);
+            Some((*name, linux_version(ctx, &bin)?, *policies))
+        })
+        .collect()
+}
+
+fn linux_versions(ctx: &Ctx) -> Vec<Finding> {
+    let mut out: Vec<Finding> = linux_chromiums(ctx)
+        .into_iter()
+        .map(|(name, v, _)| {
+            let ok = major(&v).is_some_and(|m| m >= CHROMIUM_MIN);
+            verdict(name, &v, ok, &format!("Chromium {CHROMIUM_MIN}"))
+        })
+        .collect();
+    for (name, cmd) in GECKO_LINUX {
+        let Some(bin) = find(ctx, cmd).into_iter().next() else {
+            continue;
+        };
+        out.push(match linux_version(ctx, &bin) {
+            Some(v) => verdict(
+                name,
+                &v,
+                major(&v).is_some_and(|m| m >= GECKO_MIN),
+                &format!("Firefox {GECKO_MIN}"),
+            ),
+            None => Finding::new(
+                "browsers.versions",
+                Status::Unknown,
+                format!("{name}: couldn't read its version"),
+            ),
+        });
+    }
+    if out.is_empty() {
+        out.push(Finding::new(
+            "browsers.versions",
+            Status::Info,
+            "No browsers found",
+        ));
+    }
+    out
+}
+
+/// Whether a Chromium JSON policy file turns post-quantum key agreement off.
+pub fn json_policy_off(text: &str) -> bool {
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    flat.contains("\"PostQuantumKeyAgreementEnabled\":false")
+}
 
 /// Chromium browsers whose version's first number is Chromium's major version.
 const CHROMIUM: &[(&str, &str)] = &[
@@ -66,6 +171,9 @@ fn verdict(name: &str, version: &str, ok: bool, need: &str) -> Finding {
 }
 
 pub fn versions(ctx: &Ctx) -> Vec<Finding> {
+    if ctx.os == Os::Linux {
+        return linux_versions(ctx);
+    }
     let mut out = Vec::new();
     if let Some(v) = app_version(ctx.sys, Path::new("/Applications/Safari.app")) {
         out.push(verdict(
@@ -149,6 +257,54 @@ fn firefox_turned_off(prefs: &str) -> Vec<&'static str> {
 
 pub fn policy(ctx: &Ctx) -> Vec<Finding> {
     let mut out = Vec::new();
+    match ctx.os {
+        Os::Mac => mac_chrome_policies(ctx, &mut out),
+        Os::Linux => linux_chrome_policies(ctx, &mut out),
+    }
+    let profile_roots = match ctx.os {
+        Os::Mac => vec![
+            ctx.home()
+                .join("Library/Application Support/Firefox/Profiles"),
+        ],
+        Os::Linux => vec![
+            ctx.home().join(".mozilla/firefox"),
+            ctx.home().join("snap/firefox/common/.mozilla/firefox"),
+        ],
+    };
+    for profiles in profile_roots {
+        firefox_profiles(ctx, &profiles, &mut out);
+    }
+    if out.is_empty() {
+        out.push(Finding::new(
+            "browsers.policy",
+            Status::Pass,
+            "No browser setting turns it off",
+        ));
+    }
+    out
+}
+
+fn linux_chrome_policies(ctx: &Ctx, out: &mut Vec<Finding>) {
+    for (name, v, dir) in linux_chromiums(ctx) {
+        if major(&v).is_some_and(|m| m >= CHROMIUM_POLICY_GONE) {
+            continue;
+        }
+        for file in ctx.sys.list_dir(Path::new(dir)).unwrap_or_default() {
+            if ctx
+                .sys
+                .read_to_string(&file)
+                .is_ok_and(|t| json_policy_off(&t))
+            {
+                out.push(
+                    Finding::new("browsers.policy", Status::Fail, format!("{name}: a policy turns post-quantum TLS off"))
+                        .detail(format!("PostQuantumKeyAgreementEnabled is false in {}. Remove it (or update to {CHROMIUM_POLICY_GONE}+, which ignores it).", file.display())),
+                );
+            }
+        }
+    }
+}
+
+fn mac_chrome_policies(ctx: &Ctx, out: &mut Vec<Finding>) {
     for (name, domain) in CHROMIUM {
         let Some(v) = app_version(ctx.sys, Path::new(&app(name))) else {
             continue;
@@ -163,10 +319,10 @@ pub fn policy(ctx: &Ctx) -> Vec<Finding> {
             );
         }
     }
-    let profiles = ctx
-        .home()
-        .join("Library/Application Support/Firefox/Profiles");
-    for profile in ctx.sys.list_dir(&profiles).unwrap_or_default() {
+}
+
+fn firefox_profiles(ctx: &Ctx, profiles: &Path, out: &mut Vec<Finding>) {
+    for profile in ctx.sys.list_dir(profiles).unwrap_or_default() {
         for file in ["prefs.js", "user.js"] {
             let Ok(text) = ctx.sys.read_to_string(&profile.join(file)) else {
                 continue;
@@ -186,20 +342,12 @@ pub fn policy(ctx: &Ctx) -> Vec<Finding> {
             }
         }
     }
-    if out.is_empty() {
-        out.push(Finding::new(
-            "browsers.policy",
-            Status::Pass,
-            "No browser setting turns it off",
-        ));
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::test_support::{ctx, statuses};
+    use crate::checks::test_support::{ctx, linux_ctx, statuses};
     use crate::system::fake::{FakeSystem, ok};
 
     fn plist(sys: FakeSystem, name: &str, v: &str) -> FakeSystem {
@@ -232,6 +380,34 @@ mod tests {
         let prefs = "user_pref(\"security.tls.enable_kyber\", false);\nuser_pref(\"x\", 1);";
         assert_eq!(firefox_turned_off(prefs), vec!["security.tls.enable_kyber"]);
         assert!(firefox_turned_off("user_pref(\"security.tls.enable_kyber\", true);").is_empty());
+    }
+
+    #[test]
+    fn linux_browsers_come_from_path() {
+        let sys = FakeSystem::new()
+            .file("/usr/bin/google-chrome", "")
+            .on(
+                "/usr/bin/google-chrome --version",
+                ok("Google Chrome 135.0.7049.84 \n"),
+            )
+            .file("/usr/bin/firefox", "")
+            .on("/usr/bin/firefox --version", ok("Mozilla Firefox 128.0\n"))
+            .file(
+                "/etc/opt/chrome/policies/managed/pq.json",
+                "{ \"PostQuantumKeyAgreementEnabled\": false }",
+            )
+            .file(
+                "/Users/me/.mozilla/firefox/abc.default/user.js",
+                "user_pref(\"security.tls.enable_kyber\", false);",
+            );
+        let c = linux_ctx(&sys);
+        let f = versions(&c);
+        assert_eq!(statuses(&f), vec![Status::Pass, Status::Fail]);
+        assert_eq!(f[0].title, "Google Chrome 135.0.7049.84");
+        assert_eq!(statuses(&policy(&c)), vec![Status::Fail, Status::Fail]);
+        let none = FakeSystem::new();
+        assert_eq!(versions(&linux_ctx(&none))[0].title, "No browsers found");
+        assert_eq!(statuses(&policy(&linux_ctx(&none))), vec![Status::Pass]);
     }
 
     #[test]

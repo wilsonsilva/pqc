@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::tools::{self, find, is_pq, tilde};
 use super::{Ctx, Finding, Status};
 use crate::fix::SSH_PREFER_PQ;
-use crate::system::{Cmd, System};
+use crate::system::{Cmd, Os, System};
 
 /// A host name no config should match, for reading the defaults every host gets.
 pub const ANY_HOST: &str = "pqc-check.invalid";
@@ -221,26 +221,41 @@ pub fn warning(ctx: &Ctx) -> Vec<Finding> {
         .collect()
 }
 
-fn remote_login_on(sys: &dyn System) -> Option<bool> {
-    let out = sys
-        .run(&Cmd::new("/usr/sbin/netstat", &["-an", "-p", "tcp"]))
-        .ok()?;
+/// Whether something listens on TCP port 22: `netstat` on macOS, `ss` on Linux.
+fn sshd_listening(sys: &dyn System, os: Os) -> Option<bool> {
+    let (cmd, local_col, state_col) = match os {
+        Os::Mac => (Cmd::new("/usr/sbin/netstat", &["-an", "-p", "tcp"]), 3, 5),
+        // State Recv-Q Send-Q Local:Port Peer:Port
+        Os::Linux => (Cmd::new("ss", &["-H", "-l", "-t", "-n"]), 3, 0),
+    };
+    let out = sys.run(&cmd).ok().filter(|o| o.success)?;
     Some(out.stdout.lines().any(|l| {
         let cols: Vec<&str> = l.split_whitespace().collect();
-        cols.len() >= 6
-            && cols[5] == "LISTEN"
-            && (cols[3].ends_with(".22") || cols[3].ends_with(":22"))
+        cols.len() > local_col.max(state_col)
+            && cols[state_col] == "LISTEN"
+            && (cols[local_col].ends_with(".22") || cols[local_col].ends_with(":22"))
     }))
 }
 
 pub fn server(ctx: &Ctx) -> Vec<Finding> {
-    let f = match remote_login_on(ctx.sys) {
-        None => Finding::new(
-            "ssh.server",
-            Status::Unknown,
+    // macOS calls its SSH server Remote Login.
+    let (name, off, unknown, root_hint) = match ctx.os {
+        Os::Mac => (
+            "Remote Login",
+            "Remote Login is off",
             "Couldn't tell if Remote Login is on",
+            "",
         ),
-        Some(false) => Finding::new("ssh.server", Status::Pass, "Remote Login is off"),
+        Os::Linux => (
+            "The SSH server",
+            "No SSH server is listening on port 22",
+            "Couldn't tell if an SSH server is listening",
+            " Run pqc as root to read it.",
+        ),
+    };
+    let f = match sshd_listening(ctx.sys, ctx.os) {
+        None => Finding::new("ssh.server", Status::Unknown, unknown),
+        Some(false) => Finding::new("ssh.server", Status::Pass, off),
         Some(true) => match ctx.sys.run(&Cmd::new("/usr/sbin/sshd", &["-G"])) {
             Ok(out) if out.success => {
                 let kex = kex_list(&out.stdout);
@@ -248,23 +263,27 @@ pub fn server(ctx: &Ctx) -> Vec<Finding> {
                     Finding::new(
                         "ssh.server",
                         Status::Pass,
-                        "Remote Login offers post-quantum key exchange",
+                        format!("{name} offers post-quantum key exchange"),
                     )
                     .detail("Clients choose: a client that lists ML-KEM first gets it.")
                 } else {
                     Finding::new(
                         "ssh.server",
                         Status::Fail,
-                        "Remote Login offers only classical key exchange",
+                        format!("{name} offers only classical key exchange"),
                     )
-                    .detail(format!("sshd offers {}.", kex.join(", ")))
+                    .detail(format!(
+                        "sshd offers {}. Remove the KexAlgorithms line from sshd_config, or put mlkem768x25519-sha256 in it, and update OpenSSH to 9.9+ if needed.",
+                        kex.join(", ")
+                    ))
                 }
             }
             _ => Finding::new(
                 "ssh.server",
                 Status::Unknown,
-                "Remote Login is on; couldn't read sshd's config",
-            ),
+                format!("{name} is on; couldn't read sshd's config"),
+            )
+            .detail(format!("sshd -G failed.{root_hint}")),
         },
     };
     vec![f]
@@ -345,7 +364,7 @@ pub fn live(ctx: &Ctx) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::test_support::{ctx, statuses};
+    use crate::checks::test_support::{ctx, linux_ctx, statuses};
     use crate::system::fake::{FakeSystem, fail, ok, ok_err};
 
     const APPLE: &str = "user me\nkexalgorithms ecdh-sha2-nistp256,mlkem768x25519-sha256,curve25519-sha256\nwarnweakcrypto yes\n";
@@ -450,6 +469,34 @@ mod tests {
             .on("/usr/sbin/netstat", ok("tcp6  0  0  *.22  *.*  LISTEN\n"))
             .on("/usr/sbin/sshd -G", fail("no"));
         assert_eq!(statuses(&server(&ctx(&broken))), vec![Status::Unknown]);
+    }
+
+    #[test]
+    fn linux_server_reads_ss() {
+        const SS: &str = "LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\nLISTEN 0 4096 [::]:22 [::]:*\n";
+        let on = FakeSystem::new().on("ss -H", ok(SS)).on(
+            "/usr/sbin/sshd -G",
+            ok("kexalgorithms mlkem768x25519-sha256,curve25519-sha256\n"),
+        );
+        let f = server(&linux_ctx(&on));
+        assert_eq!(statuses(&f), vec![Status::Pass]);
+        assert_eq!(
+            f[0].title,
+            "The SSH server offers post-quantum key exchange"
+        );
+        let off = FakeSystem::new().on("ss -H", ok("LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\n"));
+        assert_eq!(statuses(&server(&linux_ctx(&off))), vec![Status::Pass]);
+        let classical = FakeSystem::new()
+            .on("ss -H", ok(SS))
+            .on("/usr/sbin/sshd -G", ok("kexalgorithms curve25519-sha256\n"));
+        assert_eq!(
+            statuses(&server(&linux_ctx(&classical))),
+            vec![Status::Fail]
+        );
+        assert_eq!(
+            statuses(&server(&linux_ctx(&FakeSystem::new()))),
+            vec![Status::Unknown]
+        );
     }
 
     #[test]

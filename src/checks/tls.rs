@@ -7,7 +7,7 @@ use super::tools::{
     self, PROBE_URL, Probe, at_least, dotted, find, is_pq, macos_version, tilde, version_after,
 };
 use super::{Ctx, Finding, Status};
-use crate::system::{Cmd, System};
+use crate::system::{Cmd, Os, System};
 
 /// Whether a TLS library offers X25519MLKEM768 by default: OpenSSL 3.5+, LibreSSL 4.3+.
 /// `None` for libraries pqc doesn't know.
@@ -67,14 +67,64 @@ fn run_line(sys: &dyn System, cmd: Cmd) -> Option<String> {
 }
 
 pub fn system(ctx: &Ctx) -> Vec<Finding> {
-    let f = match macos_version(ctx.sys) {
-        Some(v) if at_least(&v, &[26]) => Finding::new("tls.system", Status::Pass, format!("macOS {} offers X25519MLKEM768", dotted(&v)))
-            .detail("URLSession and Network.framework (Safari, Mail, most apps) use hybrid post-quantum TLS 1.3 since macOS 26."),
-        Some(v) => Finding::new("tls.system", Status::Fail, format!("macOS {} has no post-quantum TLS", dotted(&v)))
-            .detail("Update to macOS 26 or later: system TLS adds X25519MLKEM768."),
-        None => Finding::new("tls.system", Status::Unknown, "Couldn't read the macOS version"),
+    let f = match ctx.os {
+        Os::Mac => match macos_version(ctx.sys) {
+            Some(v) if at_least(&v, &[26]) => Finding::new("tls.system", Status::Pass, format!("macOS {} offers X25519MLKEM768", dotted(&v)))
+                .detail("URLSession and Network.framework (Safari, Mail, most apps) use hybrid post-quantum TLS 1.3 since macOS 26."),
+            Some(v) => Finding::new("tls.system", Status::Fail, format!("macOS {} has no post-quantum TLS", dotted(&v)))
+                .detail("Update to macOS 26 or later: system TLS adds X25519MLKEM768."),
+            None => Finding::new("tls.system", Status::Unknown, "Couldn't read the macOS version"),
+        },
+        Os::Linux => linux_openssl(ctx),
     };
     vec![f]
+}
+
+/// The `Groups` setting in an OpenSSL config, when one restricts key exchange.
+pub fn openssl_groups(config: &str) -> Option<String> {
+    config.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("groups")
+            .then(|| v.trim().to_string())
+    })
+}
+
+const OPENSSL_CONFS: &[&str] = &["/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf"];
+
+/// Linux's system TLS is the distro's OpenSSL: most programs (curl, runtimes) load it.
+fn linux_openssl(ctx: &Ctx) -> Finding {
+    let Some(bin) = find(ctx, "openssl").into_iter().next() else {
+        return Finding::new("tls.system", Status::Info, "No openssl found");
+    };
+    let Some(line) = run_line(ctx.sys, Cmd::new(bin.to_string_lossy(), &["version"])) else {
+        return Finding::new(
+            "tls.system",
+            Status::Unknown,
+            "Couldn't read OpenSSL's version",
+        );
+    };
+    // "OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)": the library is what counts.
+    let lib = line
+        .split_once("(Library: ")
+        .map_or(line.as_str(), |(_, l)| l.trim_end_matches(')'))
+        .to_string();
+    let short = lib.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let groups = OPENSSL_CONFS.iter().find_map(|c| {
+        let text = ctx.sys.read_to_string(Path::new(c)).ok()?;
+        openssl_groups(&text).map(|g| (c, g))
+    });
+    match (lib_is_pq(&lib), groups) {
+        (Some(true), Some((conf, g))) if !g.split(':').any(is_pq) => {
+            Finding::new("tls.system", Status::Fail, format!("{short}: its config turns ML-KEM off"))
+                .detail(format!("{conf} sets \"Groups = {g}\". Put X25519MLKEM768 first in it, or remove the line."))
+        }
+        (Some(true), _) => Finding::new("tls.system", Status::Pass, format!("{short} offers X25519MLKEM768"))
+            .detail("Programs linked to the system OpenSSL (curl, wget, most distro runtimes) use hybrid post-quantum TLS 1.3 by default."),
+        (Some(false), _) => Finding::new("tls.system", Status::Fail, format!("{short} has no post-quantum TLS"))
+            .detail("OpenSSL 3.5 adds X25519MLKEM768. Upgrade to a release that ships it (e.g. Debian 13, Ubuntu 25.10 or later)."),
+        (None, _) => Finding::new("tls.system", Status::Unknown, format!("Couldn't judge {lib}")),
+    }
 }
 
 /// The TLS library `curl -V` names, e.g. `LibreSSL/3.3.6` or `OpenSSL/3.5.9`.
@@ -85,7 +135,16 @@ fn curl_lib(sys: &dyn System, curl: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-const CURL_HINT: &str = "Install Homebrew curl (brew install curl) and put $(brew --prefix curl)/bin before /usr/bin in PATH.";
+fn curl_hint(os: Os) -> &'static str {
+    match os {
+        Os::Mac => {
+            "Install Homebrew curl (brew install curl) and put $(brew --prefix curl)/bin before /usr/bin in PATH."
+        }
+        Os::Linux => {
+            "Use a curl built against OpenSSL 3.5+: upgrade the distro, or check which curl comes first on PATH."
+        }
+    }
+}
 
 pub fn curl(ctx: &Ctx) -> Vec<Finding> {
     let bins = find(ctx, "curl");
@@ -99,7 +158,13 @@ pub fn curl(ctx: &Ctx) -> Vec<Finding> {
                 ctx.sys,
                 Cmd::new(c.to_string_lossy(), &["-s", "--max-time", "10", PROBE_URL]),
             );
-            judge("tls.curl", &tilde(ctx, c), lib.as_deref(), probe, CURL_HINT)
+            judge(
+                "tls.curl",
+                &tilde(ctx, c),
+                lib.as_deref(),
+                probe,
+                curl_hint(ctx.os),
+            )
         })
         .collect()
 }
@@ -129,6 +194,16 @@ pub fn git(ctx: &Ctx) -> Vec<Finding> {
             let name = tilde(ctx, g);
             let helper = run_line(ctx.sys, Cmd::new(g.to_string_lossy(), &["--exec-path"]))
                 .map(|d| PathBuf::from(d).join("git-remote-https"));
+            if ctx.os == Os::Linux {
+                return match helper {
+                    Some(h) => linux_git(ctx, &name, &h),
+                    None => Finding::new(
+                        "tls.git",
+                        Status::Unknown,
+                        format!("{name}: couldn't find its HTTPS helper"),
+                    ),
+                };
+            }
             let Some(lib) = helper
                 .and_then(|h| ctx.sys.read(&h).ok())
                 .and_then(|b| linked_libcurl(&b))
@@ -169,6 +244,110 @@ pub fn git(ctx: &Ctx) -> Vec<Finding> {
         .collect()
 }
 
+/// `ldd` output as (library name, path) pairs.
+pub fn parse_ldd(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, rest) = l.trim().split_once(" => ")?;
+            let path = rest.split_whitespace().next()?;
+            path.starts_with('/')
+                .then(|| (name.to_string(), path.to_string()))
+        })
+        .collect()
+}
+
+/// The TLS library a libcurl uses, from the libraries its program loads.
+#[derive(Debug, PartialEq)]
+pub enum CurlTls {
+    OpenSsl { libcrypto: String },
+    GnuTls { lib: String },
+}
+
+pub fn curl_tls(libs: &[(String, String)]) -> Option<CurlTls> {
+    let path = |prefix: &str| {
+        libs.iter()
+            .find(|(n, _)| n.starts_with(prefix))
+            .map(|(_, p)| p.clone())
+    };
+    let curl = path("libcurl")?;
+    // Debian and Ubuntu build git against libcurl-gnutls. Other libraries load libssl and
+    // libgnutls themselves, so the name decides first.
+    let gnutls = path("libgnutls").map(|lib| CurlTls::GnuTls { lib });
+    let openssl = path("libcrypto.so").map(|libcrypto| CurlTls::OpenSsl { libcrypto });
+    if curl.contains("gnutls") {
+        gnutls
+    } else {
+        openssl.or(gnutls)
+    }
+}
+
+/// Linux: which libcurl git's HTTPS helper loads, and the TLS library behind it.
+fn linux_git(ctx: &Ctx, name: &str, helper: &Path) -> Finding {
+    let libs = ctx
+        .sys
+        .run(&Cmd::new("ldd", &[&helper.to_string_lossy()]))
+        .map(|o| parse_ldd(&o.stdout))
+        .unwrap_or_default();
+    let curl = libs
+        .iter()
+        .find(|(n, _)| n.starts_with("libcurl"))
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default();
+    let text = |p: &str| {
+        ctx.sys
+            .read(Path::new(p))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    match curl_tls(&libs) {
+        Some(CurlTls::OpenSsl { libcrypto }) => {
+            let lib = version_after(&text(&libcrypto), "OpenSSL ")
+                .map(|v| format!("OpenSSL {}", dotted(&v)));
+            match lib.as_deref().map(|l| (lib_is_pq(l), l)) {
+                Some((Some(true), l)) => Finding::new(
+                    "tls.git",
+                    Status::Pass,
+                    format!("{name} uses libcurl with {l}"),
+                )
+                .detail(curl),
+                Some((_, l)) => Finding::new(
+                    "tls.git",
+                    Status::Fail,
+                    format!("{name} over HTTPS uses classical TLS"),
+                )
+                .detail(format!("Its libcurl ({curl}) uses {l}. {GIT_HINT}")),
+                None => Finding::new("tls.git", Status::Unknown, format!("{name}: couldn't tell"))
+                    .detail(format!("It loads {curl} and {libcrypto}.")),
+            }
+        }
+        Some(CurlTls::GnuTls { lib }) => {
+            let body = text(&lib);
+            let v = version_after(&body, "GnuTLS ")
+                .map(|v| format!("GnuTLS {}", dotted(&v)))
+                .unwrap_or_else(|| "GnuTLS".into());
+            if body.contains("X25519-MLKEM768") {
+                Finding::new("tls.git", Status::Unknown, format!("{name} uses libcurl with {v}"))
+                    .detail(format!("This GnuTLS knows X25519-MLKEM768; whether it offers it depends on its priority settings. {GIT_HINT}"))
+            } else {
+                Finding::new(
+                    "tls.git",
+                    Status::Fail,
+                    format!("{name} over HTTPS uses classical TLS"),
+                )
+                .detail(format!(
+                    "Its libcurl ({curl}) uses {v}, built without ML-KEM. {GIT_HINT}"
+                ))
+            }
+        }
+        None => Finding::new(
+            "tls.git",
+            Status::Unknown,
+            format!("{name}: couldn't tell which TLS library it uses"),
+        )
+        .detail(format!("ldd {} named no libcurl.", helper.display())),
+    }
+}
+
 /// A runtime whose TLS goes through the OpenSSL (or LibreSSL) it was built with.
 struct Runtime {
     check: &'static str,
@@ -180,6 +359,7 @@ struct Runtime {
     /// Arguments that fetch [`PROBE_URL`] and print the body; `{}` is the URL.
     probe_args: &'static [&'static str],
     hint: &'static str,
+    linux_hint: &'static str,
 }
 
 const PYTHON: Runtime = Runtime {
@@ -193,6 +373,7 @@ const PYTHON: Runtime = Runtime {
         "import urllib.request as u; print(u.urlopen('{}', timeout=10).read().decode())",
     ],
     hint: "Use a Python linked to OpenSSL 3.5+ (python.org, Homebrew, mise or uv builds); /usr/bin/python3 uses LibreSSL.",
+    linux_hint: "Use a Python linked to OpenSSL 3.5+: upgrade the distro, or use a mise or uv build.",
 };
 
 const NODE: Runtime = Runtime {
@@ -205,6 +386,7 @@ const NODE: Runtime = Runtime {
         "require('https').get('{}', r => { let d = ''; r.on('data', c => d += c); r.on('end', () => console.log(d)); })",
     ],
     hint: "Update Node.js: 22.20+/24+ bundle OpenSSL 3.5.",
+    linux_hint: "Update Node.js: 22.20+/24+ bundle OpenSSL 3.5 (a distro build may use the system OpenSSL instead).",
 };
 
 const RUBY: Runtime = Runtime {
@@ -214,6 +396,7 @@ const RUBY: Runtime = Runtime {
     lib_prefix: "",
     probe_args: &["-rnet/http", "-e", "puts Net::HTTP.get(URI('{}'))"],
     hint: "Rebuild Ruby against OpenSSL 3.5+ (e.g. brew install openssl@3, then reinstall Ruby with mise or ruby-build).",
+    linux_hint: "Rebuild Ruby against OpenSSL 3.5+ (upgrade the distro's OpenSSL, then reinstall Ruby with mise or ruby-build).",
 };
 
 fn runtime(ctx: &Ctx, rt: &Runtime) -> Vec<Finding> {
@@ -234,10 +417,18 @@ fn runtime(ctx: &Ctx, rt: &Runtime) -> Vec<Finding> {
                 .collect();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let probe = tools::probe(ctx.sys, Cmd::new(program, &args));
-            judge(rt.check, &tilde(ctx, b), lib.as_deref(), probe, rt.hint)
+            let hint = match ctx.os {
+                Os::Mac => rt.hint,
+                Os::Linux => rt.linux_hint,
+            };
+            judge(rt.check, &tilde(ctx, b), lib.as_deref(), probe, hint)
         })
         .collect();
-    covered_system_copies(ctx, &bins, findings)
+    match ctx.os {
+        Os::Mac => covered_system_copies(ctx, &bins, findings),
+        // A distro's /usr/bin copy can be upgraded, so it stays a failure.
+        Os::Linux => findings,
+    }
 }
 
 /// Apple's /usr/bin copies can't be upgraded. When another build of the same runtime passes,
@@ -352,7 +543,7 @@ pub fn java(ctx: &Ctx) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::test_support::{ctx, statuses};
+    use crate::checks::test_support::{ctx, linux_ctx, statuses};
     use crate::system::fake::{FakeSystem, fail, ok, ok_err};
 
     #[test]
@@ -511,6 +702,103 @@ mod tests {
             ok_err("openjdk version \"21.0.5\" 2024-10-15\n"),
         );
         assert_eq!(statuses(&java(&ctx(&sys))), vec![Status::Fail]);
+    }
+
+    #[test]
+    fn linux_system_tls_is_openssl() {
+        let new = FakeSystem::new().file("/usr/bin/openssl", "").on(
+            "/usr/bin/openssl version",
+            ok("OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)\n"),
+        );
+        let f = system(&linux_ctx(&new));
+        assert_eq!(statuses(&f), vec![Status::Pass]);
+        assert_eq!(f[0].title, "OpenSSL 3.5.5 offers X25519MLKEM768");
+        let old = FakeSystem::new().file("/usr/bin/openssl", "").on(
+            "/usr/bin/openssl version",
+            ok("OpenSSL 3.0.13 30 Jan 2024\n"),
+        );
+        assert_eq!(statuses(&system(&linux_ctx(&old))), vec![Status::Fail]);
+        let restricted = new.file(
+            "/etc/ssl/openssl.cnf",
+            "[system_default_sect]\nGroups = X25519:P-256\n",
+        );
+        assert_eq!(
+            statuses(&system(&linux_ctx(&restricted))),
+            vec![Status::Fail]
+        );
+    }
+
+    const LDD_GNUTLS: &str = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibcurl-gnutls.so.4 => /usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4 (0x1)\n\tlibgnutls.so.30 => /usr/lib/x86_64-linux-gnu/libgnutls.so.30 (0x2)\n\tlibssl.so.3 => /usr/lib/x86_64-linux-gnu/libssl.so.3 (0x3)\n\tlibcrypto.so.3 => /usr/lib/x86_64-linux-gnu/libcrypto.so.3 (0x4)\n";
+
+    #[test]
+    fn reads_curls_tls_library_from_ldd() {
+        let libs = parse_ldd(LDD_GNUTLS);
+        assert_eq!(libs.len(), 4);
+        assert_eq!(
+            curl_tls(&libs),
+            Some(CurlTls::GnuTls {
+                lib: "/usr/lib/x86_64-linux-gnu/libgnutls.so.30".into()
+            })
+        );
+        let openssl = parse_ldd(
+            "\tlibcurl.so.4 => /usr/lib/libcurl.so.4 (0x1)\n\tlibgnutls.so.30 => /usr/lib/libgnutls.so.30 (0x2)\n\tlibcrypto.so.3 => /usr/lib/libcrypto.so.3 (0x3)\n",
+        );
+        assert_eq!(
+            curl_tls(&openssl),
+            Some(CurlTls::OpenSsl {
+                libcrypto: "/usr/lib/libcrypto.so.3".into()
+            })
+        );
+        assert_eq!(
+            curl_tls(&parse_ldd("\tlibz.so.1 => /usr/lib/libz.so.1 (0x1)\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_git_with_gnutls_without_mlkem_fails() {
+        let sys = FakeSystem::new()
+            .file("/usr/bin/git", "")
+            .on("/usr/bin/git --exec-path", ok("/usr/lib/git-core\n"))
+            .on("ldd /usr/lib/git-core/git-remote-https", ok(LDD_GNUTLS))
+            .file(
+                "/usr/lib/x86_64-linux-gnu/libgnutls.so.30",
+                "\0GnuTLS 3.8.12\0",
+            );
+        let f = git(&linux_ctx(&sys));
+        assert_eq!(statuses(&f), vec![Status::Fail]);
+        assert!(
+            f[0].detail
+                .as_ref()
+                .unwrap()
+                .contains("GnuTLS 3.8.12, built without ML-KEM")
+        );
+    }
+
+    #[test]
+    fn linux_git_with_new_openssl_passes() {
+        let sys = FakeSystem::new()
+            .file("/usr/bin/git", "")
+            .on("/usr/bin/git --exec-path", ok("/usr/libexec/git-core\n"))
+            .on("ldd", ok("\tlibcurl.so.4 => /usr/lib64/libcurl.so.4 (0x1)\n\tlibcrypto.so.3 => /usr/lib64/libcrypto.so.3 (0x2)\n"))
+            .file("/usr/lib64/libcrypto.so.3", "\0OpenSSL 3.5.4 30 Sep 2026\0");
+        assert_eq!(statuses(&git(&linux_ctx(&sys))), vec![Status::Pass]);
+    }
+
+    #[test]
+    fn linux_system_python_stays_a_failure() {
+        let sys = FakeSystem::new()
+            .file("/usr/bin/python3", "")
+            .file("/usr/local/bin/python3", "")
+            .on("/usr/bin/python3 -I -c import urllib", ok("kex=X25519\n"))
+            .on(
+                "/usr/local/bin/python3 -I -c import urllib",
+                ok("kex=X25519MLKEM768\n"),
+            );
+        assert_eq!(
+            statuses(&python(&linux_ctx(&sys))),
+            vec![Status::Pass, Status::Fail]
+        );
     }
 
     #[test]

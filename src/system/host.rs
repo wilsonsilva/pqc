@@ -9,20 +9,20 @@ use super::{Cmd, Output, System};
 
 const BASE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-pub struct MacSystem {
+pub struct HostSystem {
     home: PathBuf,
 }
 
-impl MacSystem {
+impl HostSystem {
     pub fn new() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
-        MacSystem { home }
+        HostSystem { home }
     }
 }
 
-impl Default for MacSystem {
+impl Default for HostSystem {
     fn default() -> Self {
         Self::new()
     }
@@ -36,7 +36,7 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> 
     })
 }
 
-impl System for MacSystem {
+impl System for HostSystem {
     fn home(&self) -> PathBuf {
         self.home.clone()
     }
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn run_starts_from_a_clean_env() {
-        let sys = MacSystem::new();
+        let sys = HostSystem::new();
         let out = sys
             .run(&Cmd::new("/usr/bin/env", &[]).env("X_TEST", "1"))
             .unwrap();
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn run_kills_a_command_that_overruns() {
-        let sys = MacSystem::new();
+        let sys = HostSystem::new();
         let started = Instant::now();
         let err = sys
             .run(&Cmd::new("/bin/sleep", &["5"]).timeout(Duration::from_millis(200)))

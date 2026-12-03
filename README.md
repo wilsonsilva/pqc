@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/wilsonsilva/pqc/actions/workflows/ci.yml/badge.svg)](https://github.com/wilsonsilva/pqc/actions/workflows/ci.yml)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)
+![Linux](https://img.shields.io/badge/Linux-CLI-black?logo=linux)
 ![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -11,7 +12,7 @@
   <img src="docs/screenshots/window.png" alt="The pqc window: SSH, HTTPS & TLS, Browsers, Encryption keys and VPN checks, each with a status mark and a Fix button" width="640">
 </p>
 
-pqc is a macOS menu-bar app, a CLI, and an agent skill for [Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex) and other agents. It's Rust, with a [gpui](https://www.gpui.rs) window and a native menu with Pareto-style status marks.
+pqc is a macOS menu-bar app, a CLI, and an agent skill for [Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex) and other agents. It's Rust, with a [gpui](https://www.gpui.rs) window and a native menu with Pareto-style status marks. The CLI also runs on Linux, servers included: see [Linux](#linux).
 
 ## Why
 
@@ -52,7 +53,7 @@ Safari, URLSession apps, current browsers, Go 1.24+, and runtimes linked to Open
 | **SSH** | Every ssh's *effective* key-exchange order (`ssh -G`) puts ML-KEM/sntrup761 first, and so does each host in `~/.ssh/config`. Every ssh supports post-quantum key exchange. `WarnWeakCrypto` isn't turned off. Remote Login offers it. A live GitHub connection (no authentication) negotiates it. |
 | **HTTPS & TLS** | macOS system TLS (26+). Each `curl`, `python3`, `node` and `ruby` found (Homebrew, mise, asdf, `/usr/bin`) fetches a Cloudflare trace that reports the group *it* negotiated. Which libcurl git's HTTPS helper loads. Go 1.24+ without `tlsmlkem=0`. JDK 27+. |
 | **Browsers** | Safari 26+, Chrome/Edge/Brave 131+, Firefox 132+ (Firefox-based browsers by Gecko version). No policy or pref turns ML-KEM off. |
-| **Encryption keys** | GnuPG encryption keys have a Kyber subkey. age identities are post-quantum (`age-keygen -pq`). SSH keys are listed for the inventory: they sign, so harvesting doesn't apply. |
+| **Encryption keys** | Your GnuPG encryption keys (the ones you hold secret keys for) have a Kyber subkey. age identities are post-quantum (`age-keygen -pq`). SSH keys are listed for the inventory: they sign, so harvesting doesn't apply. |
 | **VPN** | Mullvad's quantum-resistant tunnel is on. WireGuard peers have a PresharedKey. Tailscale is noted (no post-quantum option yet). |
 
 Checks that use the network are marked in the window ("connects to a server") and can be switched off, like every check. Checks run at launch, every 15 minutes and on ⌘R. Without a network, pqc falls back to judging the TLS library's version.
@@ -81,6 +82,32 @@ sudo ln -sf /Applications/pqc.app/Contents/MacOS/pqc /usr/local/bin/pqc   # opti
 
 To start it at login, add it in System Settings → General → Login Items.
 
+## Linux
+
+On Linux pqc is the CLI only: `pqc` with no arguments runs `--print`, and `--open` is macOS-only. It runs the same checks, adapted:
+
+- **SSH server**: `ss` finds a listener on port 22; reading `sshd -G` may need root.
+- **System TLS**: the distro's OpenSSL (3.5+ offers X25519MLKEM768), and any `Groups =` line in `/etc/ssl/openssl.cnf` that leaves ML-KEM out.
+- **git over HTTPS**: `ldd` finds the libcurl git's HTTPS helper loads and the TLS library behind it. Debian and Ubuntu build git against `libcurl-gnutls`, and their GnuTLS has no ML-KEM, so git over HTTPS is classical there even on Ubuntu 26.04: use SSH remotes.
+- **Browsers**: found on PATH (`google-chrome --version`, `firefox --version`, …), with Chromium policies from `/etc/opt/chrome/policies/managed/` and Firefox profiles from `~/.mozilla/firefox/`.
+- **Settings** live in `~/.config/pqc/settings.json`.
+
+Build it on the machine (needs Rust, no other system libraries):
+
+```sh
+git clone https://github.com/wilsonsilva/pqc.git && cd pqc
+cargo build --release && sudo install target/release/pqc /usr/local/bin/pqc
+```
+
+Or cross-compile a static binary on a Mac and copy it over (no Rust needed on the server):
+
+```sh
+rustup target add x86_64-unknown-linux-musl          # aarch64-unknown-linux-musl for ARM
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --target x86_64-unknown-linux-musl
+scp target/x86_64-unknown-linux-musl/release/pqc server:/usr/local/bin/pqc
+```
+
 ## CLI
 
 ```sh
@@ -95,7 +122,7 @@ pqc --open            # start the app with its window open
 
 ## Agent skill
 
-[`skills/pqc/`](skills/pqc/SKILL.md) audits a Mac and, when asked, fixes each finding and confirms it with a re-check. It uses the `pqc` binary when it's installed and checks by hand when it isn't. [`reference.md`](skills/pqc/reference.md) has the detect, fix, verify and undo steps for every check. It works in Claude Code, Codex, and any agent that reads `SKILL.md` skills.
+[`skills/pqc/`](skills/pqc/SKILL.md) audits a Mac or Linux machine and, when asked, fixes each finding and confirms it with a re-check. It uses the `pqc` binary when it's installed and checks by hand when it isn't. [`reference.md`](skills/pqc/reference.md) has the detect, fix, verify and undo steps for every check. It works in Claude Code, Codex, and any agent that reads `SKILL.md` skills.
 
 Install it with the [skills](https://github.com/vercel-labs/skills) CLI:
 
@@ -124,8 +151,8 @@ swift assets/icon/generate.swift # redraws the icons
 Code layout:
 - `src/checks/`: one module per group.
 - `src/fix.rs`: the fixes.
-- `src/system/`: the machine behind a trait, so the checks can run against a fake.
-- `src/ui/`: the menu bar and window.
+- `src/system/`: the machine behind a trait, so the checks can run against a fake. `Os` says whether the checks look at macOS or Linux; tests use either.
+- `src/ui/`: the menu bar and window (macOS only).
 
 ## Sources
 

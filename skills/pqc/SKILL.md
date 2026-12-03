@@ -1,6 +1,6 @@
 ---
 name: pqc
-description: Audit a Mac for post-quantum gaps — connections and keys exposed to harvest-now-decrypt-later (SSH, HTTPS/TLS clients, git, runtimes, browsers, GnuPG/age, VPNs) — and optionally fix them. Use when asked whether a machine is quantum-safe or PQC-ready, about ML-KEM / X25519MLKEM768 / mlkem768x25519, the OpenSSH "not using a post-quantum key exchange" warning, or the NSA/CSA post-quantum advisories.
+description: Audit a Mac or Linux machine for post-quantum gaps — connections and keys exposed to harvest-now-decrypt-later (SSH, HTTPS/TLS clients, git, runtimes, browsers, GnuPG/age, VPNs) — and optionally fix them. Use when asked whether a machine is quantum-safe or PQC-ready, about ML-KEM / X25519MLKEM768 / mlkem768x25519, the OpenSSH "not using a post-quantum key exchange" warning, or the NSA/CSA post-quantum advisories.
 argument-hint: "[fix]"
 ---
 
@@ -12,7 +12,7 @@ If the user asked for fixes (in words, or by invoking the skill with `fix`, e.g.
 
 ## 1. Audit
 
-Find the pqc CLI, first hit wins: `pqc` on PATH, `/Applications/pqc.app/Contents/MacOS/pqc`, `target/release/pqc` in a local clone of the pqc repo.
+Find the pqc CLI, first hit wins: `pqc` on PATH, `/Applications/pqc.app/Contents/MacOS/pqc` (macOS), `target/release/pqc` in a local clone of the pqc repo. pqc runs on macOS and Linux; where a check differs on Linux, reference.md says so.
 
 - **Found**: run `<pqc> --json`. Each finding has `check`, `status` (`pass`/`fail`/`unknown`/`info`), `title`, `detail`, and `fix` (an id pqc can apply itself, or null). Exit code 1 means at least one `fail`. One check can give several findings (one per binary or host).
 - **Not found**: run the detection command of every check in [reference.md](reference.md) yourself and record each result in the same shape.

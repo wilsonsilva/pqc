@@ -7,7 +7,8 @@ use super::tools::{at_least, dotted, find, first_line, tilde, version_after};
 use super::{Ctx, Finding, Status};
 use crate::system::Cmd;
 
-/// One primary key from `gpg --with-colons`, with what its usable subkeys can do.
+/// One of your primary keys (one with a secret key) from `gpg --with-colons`, with what its
+/// usable subkeys can do. Other people's public keys are theirs to upgrade.
 #[derive(Debug, Default, PartialEq)]
 pub struct GpgKey {
     pub fpr: String,
@@ -31,14 +32,14 @@ pub fn parse_gpg(colons: &str) -> Vec<GpgKey> {
         let field = |i: usize| f.get(i).copied().unwrap_or("");
         let dead = matches!(field(1), "r" | "e" | "d" | "i");
         match field(0) {
-            "pub" => {
+            "pub" | "sec" => {
                 current = (!dead).then(|| {
                     keys.push(GpgKey::default());
                     keys.len() - 1
                 });
                 want_fpr = true;
             }
-            "sub" => want_fpr = false,
+            "sub" | "ssb" => want_fpr = false,
             "fpr" if want_fpr => {
                 want_fpr = false;
                 if let Some(i) = current {
@@ -55,7 +56,7 @@ pub fn parse_gpg(colons: &str) -> Vec<GpgKey> {
             _ => continue,
         }
         // Field 12 holds a key's own capabilities in lower case.
-        let is_key = matches!(field(0), "pub" | "sub");
+        let is_key = matches!(field(0), "pub" | "sub" | "sec" | "ssb");
         if is_key
             && !dead
             && field(11).contains('e')
@@ -83,7 +84,7 @@ pub fn gpg(ctx: &Ctx) -> Vec<Finding> {
     let v_text = version.as_deref().map(dotted).unwrap_or_else(|| "?".into());
     let listing = match ctx.sys.run(&Cmd::new(
         program,
-        &["--list-keys", "--with-colons", "--fixed-list-mode"],
+        &["--list-secret-keys", "--with-colons", "--fixed-list-mode"],
     )) {
         Ok(o) if o.success => o.stdout,
         _ => {
@@ -299,11 +300,17 @@ sub:u:768:8:GGGG:1700000000::::::e:::::ky768_cv25519::
     }
 
     #[test]
+    fn parses_secret_key_listings() {
+        let secret = COLONS.replace("pub:", "sec:").replace("sub:", "ssb:");
+        assert_eq!(parse_gpg(&secret), parse_gpg(COLONS));
+    }
+
+    #[test]
     fn gpg_findings() {
         let sys = FakeSystem::new()
             .file("/opt/homebrew/bin/gpg", "")
             .on("/opt/homebrew/bin/gpg --version", ok("gpg (GnuPG) 2.4.7\n"))
-            .on("/opt/homebrew/bin/gpg --list-keys", ok(COLONS));
+            .on("/opt/homebrew/bin/gpg --list-secret-keys", ok(COLONS));
         let f = gpg(&ctx(&sys));
         assert_eq!(statuses(&f), vec![Status::Fail, Status::Pass]);
         assert!(f[0].detail.as_ref().unwrap().contains("update to 2.5+"));

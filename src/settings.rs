@@ -1,9 +1,12 @@
-//! Which checks the user turned off, kept in `~/Library/Application Support/pqc/settings.json`.
+//! Which checks the user turned off, kept in `~/Library/Application Support/pqc/settings.json`
+//! on macOS and `~/.config/pqc/settings.json` on Linux.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::system::Os;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -12,8 +15,11 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn path(home: &Path) -> PathBuf {
-        home.join("Library/Application Support/pqc/settings.json")
+    pub fn path(home: &Path, os: Os) -> PathBuf {
+        match os {
+            Os::Mac => home.join("Library/Application Support/pqc/settings.json"),
+            Os::Linux => home.join(".config/pqc/settings.json"),
+        }
     }
 
     /// Missing or unreadable settings mean every check is on.

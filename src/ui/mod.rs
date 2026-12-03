@@ -13,7 +13,7 @@ use gpui::{
 };
 use pqc::checks::{self, Finding};
 use pqc::settings::Settings;
-use pqc::system::{MacSystem, System};
+use pqc::system::{HostSystem, System};
 
 /// How often checks re-run on their own.
 pub const RUN_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -33,7 +33,7 @@ impl Global for AppState {}
 
 impl AppState {
     pub fn load() -> Self {
-        let settings_path = Settings::path(&MacSystem::new().home());
+        let settings_path = Settings::path(&HostSystem::new().home(), pqc::system::Os::Mac);
         AppState {
             settings: Settings::load(&settings_path),
             settings_path,
@@ -86,7 +86,7 @@ pub fn run_checks(cx: &mut App) {
     cx.spawn(async move |cx| {
         let findings = cx
             .background_executor()
-            .spawn(async move { checks::run_all(&MacSystem::new(), &disabled) })
+            .spawn(async move { checks::run_all(&HostSystem::new(), &disabled) })
             .await;
         cx.update(|cx| {
             let state = cx.global_mut::<AppState>();
@@ -138,7 +138,7 @@ fn apply_fix(id: &'static str, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { pqc::fix::apply(&MacSystem::new(), id) })
+            .spawn(async move { pqc::fix::apply(&HostSystem::new(), id) })
             .await;
         cx.update(|cx| {
             cx.global_mut::<AppState>().message = Some(match result {

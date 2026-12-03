@@ -4,20 +4,53 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Ctx;
-use crate::system::{Cmd, System};
+use crate::system::{Cmd, Os, System};
 
 /// Answers with the TLS version and key-exchange group the *client* negotiated (`kex=`).
 pub const PROBE_URL: &str = "https://pq.cloudflareresearch.com/cdn-cgi/trace";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// The PATH a login shell builds, as directories.
-pub fn login_path(sys: &dyn System) -> Vec<PathBuf> {
-    let out = sys
-        .run(&Cmd::new("/bin/zsh", &["-l", "-c", "print -rl -- $path"]).env("SHELL", "/bin/zsh"));
-    let mut dirs: Vec<PathBuf> = out
-        .map(|o| o.stdout.lines().map(PathBuf::from).collect())
-        .unwrap_or_default();
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+/// The PATH a login shell builds, as directories. On macOS that's zsh, the default shell; on
+/// Linux it's the user's `shell` (usually `$SHELL`), falling back to bash.
+pub fn login_path(sys: &dyn System, os: Os, shell: Option<&str>) -> Vec<PathBuf> {
+    let (mut dirs, defaults): (Vec<PathBuf>, &[&str]) = match os {
+        Os::Mac => {
+            let out = sys.run(
+                &Cmd::new("/bin/zsh", &["-l", "-c", "print -rl -- $path"]).env("SHELL", "/bin/zsh"),
+            );
+            let dirs = out
+                .map(|o| o.stdout.lines().map(PathBuf::from).collect())
+                .unwrap_or_default();
+            (dirs, &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
+        }
+        Os::Linux => {
+            let shell = shell
+                .filter(|s| s.starts_with('/') && sys.is_file(Path::new(s)))
+                .unwrap_or("/bin/bash");
+            // Profiles may print a banner; PATH is the last line.
+            let out = sys.run(
+                &Cmd::new(shell, &["-l", "-c", "printf '\\n%s\\n' \"$PATH\""]).env("SHELL", shell),
+            );
+            let dirs = out
+                .ok()
+                .and_then(|o| {
+                    o.stdout
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .map(|l| {
+                    l.split(':')
+                        .filter(|d| d.starts_with('/'))
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (dirs, &["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"])
+        }
+    };
+    for d in defaults {
         if !dirs.iter().any(|p| p == Path::new(d)) {
             dirs.push(d.into());
         }
@@ -38,7 +71,7 @@ fn manager_bins(sys: &dyn System, home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Stubs in /usr/bin that pop an install dialog unless the Command Line Tools are present.
+/// Stubs in macOS's /usr/bin that pop an install dialog unless the Command Line Tools are present.
 const CLT_STUBS: &[&str] = &["git", "python3", "ruby"];
 
 /// Every distinct `name` binary: login PATH first, then version-manager installs.
@@ -60,7 +93,11 @@ pub fn find(ctx: &Ctx, name: &str) -> Vec<PathBuf> {
         if !real_name.starts_with(name) || seen.contains(&real) {
             continue;
         }
-        if dir == Path::new("/usr/bin") && CLT_STUBS.contains(&name) && !has_clt(sys) {
+        if ctx.os == Os::Mac
+            && dir == Path::new("/usr/bin")
+            && CLT_STUBS.contains(&name)
+            && !has_clt(sys)
+        {
             continue;
         }
         seen.push(real);
@@ -194,7 +231,7 @@ pub fn macos_version(sys: &dyn System) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::test_support::ctx;
+    use crate::checks::test_support::{ctx, linux_ctx};
     use crate::system::fake::{FakeSystem, ok};
 
     #[test]
@@ -261,6 +298,35 @@ mod tests {
                 PathBuf::from("/Users/me/.local/share/mise/installs/node/26.1.0/bin/node")
             ]
         );
+    }
+
+    #[test]
+    fn linux_login_path_reads_the_users_shell() {
+        let sys = FakeSystem::new().file("/usr/bin/zsh", "").on(
+            "/usr/bin/zsh -l -c",
+            ok("Welcome!\n\n/home/me/.local/bin:/usr/bin:/bin\n"),
+        );
+        assert_eq!(
+            login_path(&sys, Os::Linux, Some("/usr/bin/zsh")),
+            [
+                "/home/me/.local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/local/bin",
+                "/snap/bin"
+            ]
+            .map(PathBuf::from)
+        );
+        // No usable shell: bash, then the defaults.
+        let sys = FakeSystem::new();
+        assert_eq!(login_path(&sys, Os::Linux, None).len(), 4);
+        assert_eq!(sys.lines_run()[0].split(' ').next(), Some("/bin/bash"));
+    }
+
+    #[test]
+    fn linux_python_in_usr_bin_is_real() {
+        let sys = FakeSystem::new().file("/usr/bin/python3", "");
+        assert_eq!(find(&linux_ctx(&sys), "python3").len(), 1);
     }
 
     #[test]
